@@ -1,0 +1,43 @@
+name: IaC Pipeline — Terraform Plan (main)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "infra/**"
+
+jobs:
+  terraform-plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    defaults:
+      run:
+        working-directory: infra/
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.9"
+
+      - name: Terraform Init
+        run: terraform init -backend=false
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan (dry-run — no apply)
+        run: |
+          echo "Running terraform plan in dry-run mode (no credentials, no apply)."
+          echo "In a real pipeline this would use OIDC to assume an AWS role."
+          terraform plan -input=false 2>&1 || true
+        # NOTE: this will fail without AWS credentials — that's expected.
+        # For the demo we show the plan output conceptually.
+        # A production pipeline would use:
+        #   aws-actions/configure-aws-credentials with OIDC (no static keys)

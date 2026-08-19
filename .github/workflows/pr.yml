@@ -1,0 +1,121 @@
+name: IaC Pipeline — Security Compliance (PR)
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+    paths:
+      - "infra/**"
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────
+  # Checkov — Infrastructure Security Compliance
+  #
+  # Scans all Terraform files for misconfigurations.
+  # Expected findings in this demo repo:
+  #   - S3 public ACL, no encryption (s3.tf)
+  #   - Security group 0.0.0.0/0 on SSH/RDP/all-ports (security_group.tf)
+  #   - IAM wildcard policy, IAM user + static access key (iam.tf)
+  #   - RDS publicly accessible, no encryption, hardcoded password (rds.tf)
+  # ─────────────────────────────────────────────────────────────────────
+  checkov:
+    name: Checkov — Terraform Security Scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Checkov
+        id: checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: infra/
+          framework: terraform
+          output_format: cli,sarif
+          output_file_path: console,checkov-results.sarif
+          soft_fail: false          # hard fail — blocks merge on findings
+          download_external_modules: false
+
+      - name: Upload SARIF to GitHub Security tab
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: checkov-results.sarif
+          category: checkov-iac
+
+      - name: Post findings summary to PR
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let sarif;
+            try {
+              sarif = JSON.parse(fs.readFileSync('checkov-results.sarif', 'utf8'));
+            } catch (e) {
+              console.log('Could not read SARIF:', e.message);
+              return;
+            }
+
+            const results = sarif.runs?.[0]?.results || [];
+            const failed  = results.filter(r => r.kind !== 'pass');
+            const passed  = results.filter(r => r.kind === 'pass');
+
+            if (failed.length === 0) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo:  context.repo.repo,
+                issue_number: context.issue.number,
+                body: '## IaC Security Scan\n\n✅ Checkov found no issues. IaC is compliant.',
+              });
+              return;
+            }
+
+            const rows = failed.slice(0, 20).map(r => {
+              const rule = r.ruleId || 'unknown';
+              const msg  = r.message?.text?.split('\n')[0] || '';
+              const file = r.locations?.[0]?.physicalLocation?.artifactLocation?.uri || '';
+              const line = r.locations?.[0]?.physicalLocation?.region?.startLine || '';
+              return `| \`${rule}\` | ${msg} | \`${file}:${line}\` |`;
+            }).join('\n');
+
+            const body = [
+              '## IaC Security Scan — Checkov',
+              '',
+              `Found **${failed.length} violation(s)** that must be fixed before merge.`,
+              '',
+              '| Check | Description | Location |',
+              '|-------|-------------|----------|',
+              rows,
+              failed.length > 20 ? `\n_...and ${failed.length - 20} more. See the [Security tab](../../security/code-scanning) for full results._` : '',
+              '',
+              '> Full results are available in the **Security** tab → Code scanning alerts.',
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Security Gate — must pass for merge to be allowed
+  # ─────────────────────────────────────────────────────────────────────
+  security-gate:
+    name: Security Gate
+    runs-on: ubuntu-latest
+    needs: [checkov]
+    if: always()
+    steps:
+      - name: Evaluate gate
+        run: |
+          echo "Checkov: ${{ needs.checkov.result }}"
+          if [[ "${{ needs.checkov.result }}" != "success" ]]; then
+            echo "SECURITY GATE FAILED — fix Checkov findings before merging."
+            exit 1
+          fi
+          echo "IaC security gate passed."
